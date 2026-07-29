@@ -2,3 +2,5 @@ PyYAML>=6.0
 click>=8.0
 PyGithub>=2.0
 deepdiff>=7.0
+flask>=3.0
+markdown>=3.6
