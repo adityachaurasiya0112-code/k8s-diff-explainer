@@ -1,0 +1,134 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# k8s-diff-explainer – PR comment workflow
+# ─────────────────────────────────────────────────────────────────────────────
+# Runs whenever a pull request touches YAML files under k8s/ or manifests/.
+# Compares the base-branch version of those files against the PR's version
+# and posts an impact summary comment on the PR.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: k8s-diff-explainer
+
+on:
+  pull_request:
+    paths:
+      - "k8s/**/*.yaml"
+      - "k8s/**/*.yml"
+      - "manifests/**/*.yaml"
+      - "manifests/**/*.yml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  explain:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out PR HEAD
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out base branch (for old versions)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          path: __base
+
+      - name: Fetch PR head ref (for accurate diff)
+        run: git fetch origin ${{ github.event.pull_request.head.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Identify changed YAML manifests
+        id: changed-yamls
+        run: |
+          # Collect changed YAML file paths into a JSON array.
+          # Use head_ref directly instead of HEAD because Actions checks out a
+          # merge commit (refs/pull/N/merge), where diff against base is empty.
+          # Use directory paths without ** glob — git pathspec doesn't support
+          # ** without :(glob) prefix. Filter for .yaml/.yml extensions via grep.
+          mapfile -t files < <(
+            git diff --name-only --diff-filter=AM \
+              origin/${{ github.event.pull_request.base.ref }}...origin/${{ github.event.pull_request.head.ref }} \
+              -- k8s/ manifests/ \
+            | grep -E '\.(yaml|yml)$' || true
+          )
+          json="[]"
+          if [ ${#files[@]} -gt 0 ]; then
+            json=$(printf '%s\n' "${files[@]}" | jq -R -s 'split("\n")[:-1]')
+          fi
+          echo "files=$json" >> "$GITHUB_OUTPUT"
+
+      - name: Generate impact report
+        id: report
+        run: |
+          python << 'PYEOF'
+          import json, os, sys
+          from pathlib import Path
+
+          from k8s_diff_explainer.parser import load_manifest, diff_manifests
+          from k8s_diff_explainer.report import generate_report
+
+          files = json.loads(os.environ["FILES"])
+          if not files:
+              print("No YAML files changed -- skipping.")
+              sys.exit(0)
+
+          all_changes = []
+          for f in files:
+              old_path = Path("__base") / f
+              new_path = Path(f)
+
+              if not old_path.exists():
+                  print(f"Skipping {f} (new file -- no base version)")
+                  continue
+
+              old = load_manifest(str(old_path))
+              new = load_manifest(str(new_path))
+              changes = diff_manifests(old, new)
+              all_changes.extend(changes)
+
+          if not all_changes:
+              print("No differences detected between old and new manifests.")
+              report = "## Kubernetes Manifest Impact Summary\n\nNo changes detected."
+          else:
+              report = generate_report(all_changes)
+
+          report_path = Path("/tmp/k8s-diff-report.md")
+          report_path.write_text(report, encoding="utf-8")
+          print(f"Report written ({len(report)} chars)")
+          PYEOF
+        env:
+          FILES: ${{ steps.changed-yamls.outputs.files }}
+
+      - name: Post comment on PR
+        run: |
+          python << 'PYEOF'
+          from pathlib import Path
+
+          from k8s_diff_explainer.github_bot import post_pr_comment
+
+          report_path = Path("/tmp/k8s-diff-report.md")
+          if not report_path.exists():
+              print("No report file found -- nothing to post.")
+              exit(0)
+
+          report = report_path.read_text(encoding="utf-8")
+
+          post_pr_comment(
+              repo_name="${{ github.repository }}",
+              pr_number=${{ github.event.pull_request.number }},
+              github_token="${{ secrets.GITHUB_TOKEN }}",
+              report_markdown=report,
+          )
+          PYEOF
